@@ -68,30 +68,104 @@ chmod +x cloudflared
 
 # ---------------------------------------------------------------------------
 # 2. authorized_keys
-#    取不到公钥就立刻失败。
+#    公钥有两个来源，可以单独使用，也可以叠加：
+#      a) 触发 workflow 时手动填写的公钥（环境变量 SSH_KEY，即 ssh_key 输入）
+#         支持多把：用换行或字面量 \n 分隔。
+#      b) 触发者 GitHub 账户里已上传的公钥（USE_GITHUB_KEYS != false 时启用）
+#    最终一把可用的公钥都没有就立刻失败。
 #    否则脚本会照常启动 sshd 并打印连接命令，
 #    然后 job 干等满 6 小时而谁都连不上。
 # ---------------------------------------------------------------------------
-api_url="https://api.github.com/users/${GITHUB_ACTOR}/keys?per_page=100"
-# 带上 GITHUB_TOKEN：匿名请求的限流是按「来源 IP」算的（60 次/小时），
-# 而托管 runner 的出口 IP 是共享的，经常还没开始就被限流；
-# 用 token 之后限额按仓库计（5000 次/小时），基本不会再误伤。
-api_args=(-H 'Accept: application/vnd.github+json')
-if [ -n "${GITHUB_TOKEN:-}" ]; then
-    api_args+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+: > authorized_keys
+custom_count=0
+github_count=0
+
+# 2a. 手动传入的公钥
+#     SSH_KEY 来自 workflow 输入，属于不可信文本：这里只把它当数据处理
+#     （逐行交给 ssh-keygen 校验），绝不 eval / 拼进命令。
+if [ -n "${SSH_KEY:-}" ]; then
+    # 把字面量 \n（单行输入框里没法敲换行）也当作分隔符，并去掉 \r
+    raw_keys=${SSH_KEY//$'\r'/}
+    raw_keys=${raw_keys//\\n/$'\n'}
+    line_no=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line_no=$((line_no + 1))
+        # 去掉首尾空白，跳过空行和注释
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [ -n "$line" ] || continue
+        case "$line" in \#*) continue ;; esac
+        # 逐把校验，格式不对的直接报错，避免静默忽略后才发现连不上
+        printf '%s\n' "$line" > .custom_key.tmp
+        if ! ssh-keygen -l -f .custom_key.tmp >/dev/null 2>&1; then
+            rm -f .custom_key.tmp
+            fail "ssh_key 第 ${line_no} 行不是有效的 SSH 公钥（应形如 'ssh-ed25519 AAAA... 备注'）。
+  注意这里要填的是公钥（.pub 文件内容），不是私钥。"
+        fi
+        rm -f .custom_key.tmp
+        printf '%s\n' "$line" >> authorized_keys
+        custom_count=$((custom_count + 1))
+    done <<< "$raw_keys"
+    [ "$custom_count" -gt 0 ] || fail "ssh_key 输入不为空，但没有解析出任何公钥。"
+    echo "Added ${custom_count} SSH key(s) from the ssh_key workflow input"
 fi
-api_body=$(curl -fsS --retry 3 "${api_args[@]}" "$api_url") \
-    || fail "无法获取 ${api_url}（限流或网络问题）"
 
-printf '%s' "$api_body" | jq -e 'type == "array"' >/dev/null \
-    || fail "GitHub API 返回的不是数组，可能是限流响应：$(printf '%s' "$api_body" | head -c 200)"
+# 2b. GitHub 账户里的公钥
+use_github_keys="${USE_GITHUB_KEYS:-true}"
+if [ "$use_github_keys" != "false" ]; then
+    api_url="https://api.github.com/users/${GITHUB_ACTOR}/keys?per_page=100"
+    # 带上 GITHUB_TOKEN：匿名请求的限流是按「来源 IP」算的（60 次/小时），
+    # 而托管 runner 的出口 IP 是共享的，经常还没开始就被限流；
+    # 用 token 之后限额按仓库计（5000 次/小时），基本不会再误伤。
+    api_args=(-H 'Accept: application/vnd.github+json')
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+        api_args+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+    fi
 
-printf '%s' "$api_body" | jq -r '.[].key' > authorized_keys
+    github_ok=yes
+    github_err=""
+    if api_body=$(curl -fsS --retry 3 "${api_args[@]}" "$api_url"); then
+        if printf '%s' "$api_body" | jq -e 'type == "array"' >/dev/null; then
+            printf '%s' "$api_body" | jq -r '.[].key' >> authorized_keys
+            github_count=$(printf '%s' "$api_body" | jq 'length')
+        else
+            github_ok=no
+            github_err="GitHub API 返回的不是数组，可能是限流响应：$(printf '%s' "$api_body" | head -c 200)"
+        fi
+    else
+        github_ok=no
+        github_err="无法获取 ${api_url}（限流或网络问题）"
+    fi
+
+    if [ "$github_ok" = no ]; then
+        # 已经手动提供了公钥时，GitHub 拉取失败不应该拖垮整个 job
+        if [ "$custom_count" -gt 0 ]; then
+            echo "::warning::${github_err}；将只使用 ssh_key 输入中的公钥。"
+            github_count=0
+        else
+            fail "$github_err"
+        fi
+    elif [ "$github_count" -gt 0 ]; then
+        echo "Added ${github_count} SSH key(s) from GitHub user: ${GITHUB_ACTOR}"
+    fi
+fi
+
+# 去重并去掉空行，保持原有顺序
+awk 'NF && !seen[$0]++' authorized_keys > authorized_keys.dedup
+mv authorized_keys.dedup authorized_keys
 key_count=$(grep -c . authorized_keys || true)
-[ "$key_count" -gt 0 ] || fail "用户 ${GITHUB_ACTOR} 的 GitHub 账户里没有任何 SSH 公钥。
-  请先到 https://github.com/settings/keys 添加公钥，否则无法登录。"
+if [ "$key_count" -eq 0 ]; then
+    if [ "$use_github_keys" = "false" ]; then
+        fail "没有可用的 SSH 公钥：已禁用 GitHub 公钥（use_github_keys=false），
+  且 ssh_key 输入为空。请在触发 workflow 时填写 ssh_key。"
+    else
+        fail "用户 ${GITHUB_ACTOR} 的 GitHub 账户里没有任何 SSH 公钥，且未通过 ssh_key 输入提供公钥。
+  请先到 https://github.com/settings/keys 添加公钥，
+  或者在触发 workflow 时直接填写 ssh_key，否则无法登录。"
+    fi
+fi
 chmod 600 authorized_keys
-echo "Configured ${key_count} SSH key(s) for user: ${GITHUB_ACTOR}"
+echo "Configured ${key_count} SSH key(s) in total (ssh_key input: ${custom_count}, GitHub: ${github_count})"
 
 # ---------------------------------------------------------------------------
 # 3. host key —— ed25519，比 RSA 更快也更现代
