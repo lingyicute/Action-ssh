@@ -22,11 +22,13 @@
 ### 连接到 SSH 环境 (Linux)
 
 1.  **准备 SSH 密钥**
-    请确保您已经在您的 GitHub 账户中添加了您的 SSH 公钥。您可以在[这里](https://github.com/settings/keys)查看和添加。
+    有两种方式，任选其一（也可以同时使用）：
+    - **使用 GitHub 账户里的公钥**：确保您已经在 GitHub 账户中添加了 SSH 公钥，可以在[这里](https://github.com/settings/keys)查看和添加。
+    - **触发 Workflow 时直接填写公钥**：不想（或不能）修改 GitHub 账户的密钥时，在下一步的 `ssh_key` 输入框里粘贴公钥即可，详见下文「在触发时设置 SSH 公钥」。
 
 2.  **运行相关的 Workflow**
     - 在您仓库的 "Actions" 页面，从左侧选择一个您想要运行的 Workflow (例如 `bare SSH Github-runner`)。
-    - 点击 "Run workflow" 下拉菜单并启动。
+    - 点击 "Run workflow" 下拉菜单，按需填写 `ssh_key`，然后启动。
 
 3.  **获取连接命令并连接**
     - Workflow 启动后，点击进入该 Workflow 的运行日志页面。
@@ -46,6 +48,33 @@
       （走同一条 `ProxyCommand` 隧道，用法与普通 SSH 一致），
       例如把 `ssh ... runner@action-sshd-cloudflared` 换成
       `scp -o ProxyCommand='cloudflared access tcp --hostname <地址>' 本地文件 runner@action-sshd-cloudflared:`。
+
+### 在触发时设置 SSH 公钥
+
+`bare-ssh.yml`、`bare-ssh-arm.yml`、`KDE.yml` 在 "Run workflow" 时提供两个输入项：
+
+| 输入项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `ssh_key` | 空 | 要允许登录的 SSH **公钥**（`.pub` 文件的内容，如 `ssh-ed25519 AAAA... 备注`）。支持多把公钥，用换行或字面量 `\n` 分隔。 |
+| `use_github_keys` | `true` | 是否同时加入触发者 GitHub 账户里已上传的公钥。 |
+
+行为说明：
+
+*   只填 `ssh_key`、保持 `use_github_keys` 为 `true`：两边的公钥都可以登录（自动去重）。
+*   填了 `ssh_key` 且取消勾选 `use_github_keys`：只有填写的公钥可以登录，不会访问 GitHub API，适合账户里没有公钥的情况。
+*   不填 `ssh_key`：与原来的行为完全一致，只使用 GitHub 账户里的公钥。
+*   公钥格式会在启动时用 `ssh-keygen` 校验，填错（例如误填了私钥）会立刻失败并给出提示，而不是等到连不上才发现。
+*   已填写 `ssh_key` 时，即使 GitHub 公钥拉取失败（限流、网络问题）也只会给出警告，并继续使用填写的公钥。
+
+> [!note]
+> 这里只填**公钥**，不要填私钥。`ssh_key` 作为 workflow 输入会显示在运行记录里，公钥本身不是机密，所以没有问题；
+> 但私钥一旦填进去就等于泄露了。
+
+生成公钥的方式示例：
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/id_actions   # 然后复制 ~/.ssh/id_actions.pub 的内容
+```
 
 ### 连接到 RDP 环境 (Windows)
 
@@ -75,7 +104,8 @@
 ### 连接到 RDP 环境 (Linux Desktop)
 
 1.  **准备 SSH 密钥**
-    请确保您已经在您的 GitHub 账户中添加了您的 SSH 公钥。您可以在[这里](https://github.com/settings/keys)查看和添加。
+    请确保您已经在您的 GitHub 账户中添加了您的 SSH 公钥（[这里](https://github.com/settings/keys)），
+    或者在触发 Workflow 时通过 `ssh_key` 输入框直接填写公钥（见上文「在触发时设置 SSH 公钥」）。
 
 2.  **运行相关的 Workflow**
     - 在您仓库的 "Actions" 页面，从左侧选择一个您想要运行的 Workflow (例如 `KDE Github-runner`)。
@@ -109,7 +139,8 @@
 **日志里没有出现连接命令，或者直接报错退出**
 
 最常见的原因是**你的 GitHub 账户里没有 SSH 公钥**。请到
-[github.com/settings/keys](https://github.com/settings/keys) 添加一把公钥后重试。
+[github.com/settings/keys](https://github.com/settings/keys) 添加一把公钥后重试，
+或者在触发 workflow 时直接填写 `ssh_key`。
 脚本现在会在启动前检查这一点并立即失败，不会再让你对着一个连不上的 runner 干等。
 
 **`ERROR: cloudflared 下载失败` / `无法执行`**
