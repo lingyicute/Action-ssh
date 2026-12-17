@@ -21,6 +21,16 @@ on:
         required: false
         type: number
         default: 360
+      ssh-key:
+        description: "额外的 SSH 公钥（可选，多把用换行或字面量 \\n 分隔）"
+        required: false
+        type: string
+        default: ""
+      use-github-keys:
+        description: "是否同时使用触发者 GitHub 账户里的公钥"
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -109,6 +119,11 @@ jobs:
 
       - name: Start SSH environment
         shell: bash
+        env:
+          # 用户输入一律经 env 传入，不要用 ${{ }} 直接拼进 run 脚本（防脚本注入）
+          SSH_KEY: ${{ inputs.ssh-key }}
+          USE_GITHUB_KEYS: ${{ inputs.use-github-keys }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           bash "$GITHUB_WORKSPACE/setup-ssh"
 
