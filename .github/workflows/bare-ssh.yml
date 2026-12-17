@@ -6,9 +6,22 @@ permissions:
 
 on:
   workflow_dispatch:
+    inputs:
+      ssh_key:
+        description: "SSH 公钥（可选，.pub 文件内容；多把用换行或 \\n 分隔）。填写后可用该公钥登录"
+        required: false
+        type: string
+        default: ""
+      use_github_keys:
+        description: "同时使用触发者 GitHub 账户里已上传的公钥"
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   build:
     uses: ./.github/workflows/reusable-linux-ssh.yml
     with:
+      ssh-key: ${{ inputs.ssh_key }}
+      use-github-keys: ${{ inputs.use_github_keys }}
       runs-on: ubuntu-26.04
